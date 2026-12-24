@@ -21,7 +21,9 @@
 
 #include <stdint.h>
 
-#if defined(_MSC_VER)
+/* clang-cl for ARM takes the __atomic builtins below: the MSVC loads and stores here only stop the
+ * compiler from reordering, which is enough for acquire and release on x86, but not on ARM. */
+#if defined(_MSC_VER) && !(defined(__clang__) && (defined(_M_ARM64) || defined(_M_ARM64EC)))
 
 # include <intrin.h>
 
@@ -296,7 +298,7 @@ static inline uint64_t vkd3d_atomic_uint64_compare_exchange(UINT64* target, uint
     return expected;
 }
 
-# ifndef __MINGW32__
+# if !defined(__MINGW32__) && !defined(_MSC_VER)
 #  define InterlockedIncrement(target)                            vkd3d_atomic_uint32_increment(target, vkd3d_memory_order_seq_cst)
 #  define InterlockedDecrement(target)                            vkd3d_atomic_uint32_decrement(target, vkd3d_memory_order_seq_cst)
 #  define InterlockedCompareExchange(target, desired, expected)   vkd3d_atomic_uint32_compare_exchange(target, expected, desired, vkd3d_memory_order_seq_cst, vkd3d_memory_order_acquire)

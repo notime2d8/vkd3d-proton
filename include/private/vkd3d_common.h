@@ -332,13 +332,15 @@ static inline uint64_t vkd3d_get_current_time_ns(void)
 #endif
 }
 
-#ifdef _MSC_VER
+/* No rdtsc on ARM, and none that ARM64EC code could use. */
+#if defined(_MSC_VER) && !defined(_M_ARM64) && !defined(_M_ARM64EC)
+#define VKD3D_MSVC_RDTSC
 #pragma intrinsic(__rdtsc)
 #endif
 
 static inline uint64_t vkd3d_get_current_time_ticks(void)
 {
-#ifdef _MSC_VER
+#ifdef VKD3D_MSVC_RDTSC
     return __rdtsc();
 #elif defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__))
     return __builtin_ia32_rdtsc();
