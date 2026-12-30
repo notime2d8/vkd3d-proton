@@ -235,6 +235,10 @@ typedef struct SECURITY_ATTRIBUTES SECURITY_ATTRIBUTES;
 /* Remove static qualifier and add hybrid_patchable */
 # define VKD3D_METHODENTRY(return_type) VKD3D_METHODENTRYBASE(return_type, , __attribute__((hybrid_patchable)))
 # define VKD3D_METHODENTRY_NONSTATIC(return_type) VKD3D_METHODENTRYBASE(return_type, , __attribute__((hybrid_patchable)))
+#elif defined(_M_HYBRID)
+/* The same for ARM64 code in a 32-bit DLL, so that overlays can hook the methods. */
+# define VKD3D_METHODENTRY(return_type) VKD3D_METHODENTRYBASE(__declspec(hybrid_patchable) return_type, , )
+# define VKD3D_METHODENTRY_NONSTATIC(return_type) VKD3D_METHODENTRYBASE(__declspec(hybrid_patchable) return_type, , )
 #else
 /* Attribute is avoided and static is used if desired */
 # define VKD3D_METHODENTRY(return_type) VKD3D_METHODENTRYBASE(return_type, static, )

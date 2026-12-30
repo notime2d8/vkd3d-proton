@@ -37,7 +37,12 @@ typedef enum
     vkd3d_memory_order_seq_cst,
 } vkd3d_memory_order;
 
-# define vkd3d_atomic_rw_barrier() _ReadWriteBarrier()
+/* ARM64 code inside a 32-bit x86 DLL (cl /hybrid:x86arm64) has the x86 names, but an ARM memory model. */
+# ifdef _M_HYBRID
+#  define vkd3d_atomic_rw_barrier() __dmb(_ARM64_BARRIER_ISH)
+# else
+#  define vkd3d_atomic_rw_barrier() _ReadWriteBarrier()
+# endif
 
 FORCEINLINE void vkd3d_atomic_load_barrier(vkd3d_memory_order order)
 {
@@ -169,7 +174,7 @@ FORCEINLINE uint32_t vkd3d_atomic_uint32_compare_exchange(uint32_t* target, uint
 
 FORCEINLINE uint64_t vkd3d_atomic_uint64_load_explicit(UINT64 *target, vkd3d_memory_order order)
 {
-#if defined(_M_IX86)
+#if defined(_M_IX86) && !defined(_M_HYBRID)
     /* On 32-bit x86, only 32-bit aligned reads or smaller will not tear. lock cmpxchg8b reads all 8 bytes in
      * a single atomic operation. Compare and exchanges with a value of 0, so it will never change the value. */
     (void)order;
@@ -183,7 +188,7 @@ FORCEINLINE uint64_t vkd3d_atomic_uint64_load_explicit(UINT64 *target, vkd3d_mem
 
 FORCEINLINE void vkd3d_atomic_uint64_store_explicit(UINT64 *target, uint64_t value, vkd3d_memory_order order)
 {
-#if defined(_M_IX86)
+#if defined(_M_IX86) && !defined(_M_HYBRID)
     /* On 32-bit x86, only 32-bit aligned writes or smaller will not tear. lock cmpxchg8b writes all 8 bytes in
      * a single atomic operation. */
     (void)order;

@@ -32,6 +32,8 @@ static inline void vkd3d_pause(void)
 {
 #ifdef __SSE2__
     _mm_pause();
+#elif defined(_M_HYBRID)
+    __isb(_ARM64_BARRIER_SY);
 #elif defined(__aarch64__) || defined(__arm64ec__)
     /* yield does nothing on Arm's own cores; isb waits about as long as pause. */
     __asm__ __volatile__("isb");

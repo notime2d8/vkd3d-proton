@@ -25,6 +25,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <io.h>
+#include <share.h>
 #else
 #include <unistd.h>
 #include <sys/mman.h>
@@ -90,9 +91,9 @@ FILE *vkd3d_file_open_exclusive_write(const char *path)
      * Older MSVC runtimes do not support wbx. */
     FILE *file = NULL;
     int fd;
-    fd = _open(path, _O_BINARY | _O_WRONLY | _O_CREAT | _O_EXCL | _O_TRUNC | _O_SEQUENTIAL,
-            _S_IWRITE | _S_IREAD);
-    if (fd >= 0)
+    /* Not _open: a hybrid (CHPE) DLL cannot import functions with a variable argument list. */
+    if (!_sopen_s(&fd, path, _O_BINARY | _O_WRONLY | _O_CREAT | _O_EXCL | _O_TRUNC | _O_SEQUENTIAL,
+            _SH_DENYNO, _S_IWRITE | _S_IREAD))
     {
         file = _fdopen(fd, "wb");
         /* _fdopen takes ownership. */

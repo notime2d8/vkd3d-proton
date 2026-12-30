@@ -68,9 +68,12 @@ static inline size_t align(size_t addr, size_t alignment)
 # define VKD3D_UNUSED
 #endif  /* __GNUC__ */
 
-#if __has_attribute(__counted_by__)
-# define vkd3d_counted_by(member) __attribute__((__counted_by__(member)))
-#else
+#ifdef __has_attribute
+# if __has_attribute(__counted_by__)
+#  define vkd3d_counted_by(member) __attribute__((__counted_by__(member)))
+# endif
+#endif
+#ifndef vkd3d_counted_by
 # define vkd3d_counted_by(member)
 #endif
 
@@ -333,7 +336,7 @@ static inline uint64_t vkd3d_get_current_time_ns(void)
 }
 
 /* No rdtsc on ARM, and none that ARM64EC code could use. */
-#if defined(_MSC_VER) && !defined(_M_ARM64) && !defined(_M_ARM64EC)
+#if defined(_MSC_VER) && !defined(_M_ARM64) && !defined(_M_ARM64EC) && !defined(_M_HYBRID)
 #define VKD3D_MSVC_RDTSC
 #pragma intrinsic(__rdtsc)
 #endif
