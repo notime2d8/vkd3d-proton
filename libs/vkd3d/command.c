@@ -2923,6 +2923,18 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_allocator_GetDevice(ID3D12Command
     return d3d12_device_query_interface(allocator->device, iid, device);
 }
 
+/* With inline submission the application's fences are not ours: it can see that a submission is done before the fence worker
+ * has dropped the submission's references. Then the timeline tells whether the reset is safe. */
+static bool d3d12_command_allocator_is_idle(struct d3d12_command_allocator *allocator)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &allocator->device->vk_procs;
+    uint64_t value;
+
+    return allocator->inline_semaphore && !allocator->inline_unknown &&
+            VK_CALL(vkGetSemaphoreCounterValue(allocator->device->vk_device, allocator->inline_semaphore, &value)) == VK_SUCCESS &&
+            value >= allocator->inline_semaphore_value;
+}
+
 static HRESULT STDMETHODCALLTYPE d3d12_command_allocator_Reset(ID3D12CommandAllocator *iface)
 {
     struct d3d12_command_allocator *allocator = impl_from_ID3D12CommandAllocator(iface);
@@ -2946,7 +2958,8 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_allocator_Reset(ID3D12CommandAllo
     }
 
     /* We only expect there to be only one internal ref live, the public refcount. */
-    if ((internal_refs = vkd3d_atomic_uint32_load_explicit(&allocator->internal_refcount, vkd3d_memory_order_acquire)) > 1)
+    if ((internal_refs = vkd3d_atomic_uint32_load_explicit(&allocator->internal_refcount, vkd3d_memory_order_acquire)) > 1 &&
+            !d3d12_command_allocator_is_idle(allocator))
     {
         /* HACK: There are currently command lists waiting to be submitted to the queue in the submission threads.
          * Buggy application, but work around this by not resetting the command pool this time.
@@ -23562,6 +23575,9 @@ VKD3D_METHODENTRY_NONSTATIC(ULONG) d3d12_command_queue_AddRef(ID3D12CommandQueue
     return refcount;
 }
 
+static void d3d12_command_queue_transition_pool_deinit(struct d3d12_command_queue_transition_pool *pool,
+        struct d3d12_device *device);
+
 VKD3D_METHODENTRY_NONSTATIC(ULONG) d3d12_command_queue_Release(ID3D12CommandQueue *iface)
 {
     struct d3d12_command_queue *command_queue = impl_from_ID3D12CommandQueue(iface);
@@ -23586,6 +23602,12 @@ VKD3D_METHODENTRY_NONSTATIC(ULONG) d3d12_command_queue_Release(ID3D12CommandQueu
         d3d12_command_queue_submit_stop(command_queue);
 
         pthread_join(command_queue->submission_thread, NULL);
+        if (command_queue->inline_pool)
+        {
+            d3d12_command_queue_transition_pool_deinit(command_queue->inline_pool, command_queue->device);
+            vkd3d_free(command_queue->inline_pool);
+            pthread_mutex_destroy(&command_queue->inline_lock);
+        }
         pthread_mutex_destroy(&command_queue->queue_lock);
         pthread_cond_destroy(&command_queue->queue_cond);
 
@@ -25985,6 +26007,20 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
         submission_info->command_allocators = exec->command_allocators;
         submission_info->num_command_allocators = exec->num_command_allocators;
 
+        if (command_queue->inline_pool)
+        {
+            for (i = 0; i < exec->num_command_allocators; i++)
+            {
+                struct d3d12_command_allocator *allocator = exec->command_allocators[i];
+
+                /* One timeline only: lists of one allocator on several queue families are left to the fence worker. */
+                if (allocator->inline_semaphore && allocator->inline_semaphore != fence_info.vk_semaphore)
+                    allocator->inline_unknown = true;
+                allocator->inline_semaphore = fence_info.vk_semaphore;
+                allocator->inline_semaphore_value = fence_info.vk_semaphore_value;
+            }
+        }
+
         if (FAILED(hr = vkd3d_enqueue_timeline_semaphore(&command_queue->fence_worker, &fence_info, &exec->timeline_cookie)))
         {
             ERR("Failed to enqueue timeline semaphore.\n");
@@ -26473,6 +26509,9 @@ void d3d12_command_queue_add_submission_locked(struct d3d12_command_queue *queue
     pthread_cond_signal(&queue->queue_cond);
 }
 
+static bool d3d12_command_queue_process_submission(struct d3d12_command_queue *queue,
+        struct d3d12_command_queue_submission submission, struct d3d12_command_queue_transition_pool *pool);
+
 static void d3d12_command_queue_add_submission(struct d3d12_command_queue *queue,
         const struct d3d12_command_queue_submission *sub)
 {
@@ -26480,6 +26519,15 @@ static void d3d12_command_queue_add_submission(struct d3d12_command_queue *queue
      * with the submission thread that calls vkQueueSubmit. */
     if (d3d12_device_use_embedded_mutable_descriptors(queue->device))
         vkd3d_memcpy_non_temporal_barrier();
+
+    if (queue->inline_pool && sub->type != VKD3D_SUBMISSION_STOP)
+    {
+        pthread_mutex_lock(&queue->inline_lock);
+        vkd3d_atomic_uint32_increment(&queue->inflight_submissions, vkd3d_memory_order_relaxed);
+        d3d12_command_queue_process_submission(queue, *sub, queue->inline_pool);
+        pthread_mutex_unlock(&queue->inline_lock);
+        return;
+    }
 
     pthread_mutex_lock(&queue->queue_lock);
     d3d12_command_queue_add_submission_locked(queue, sub);
@@ -26534,20 +26582,155 @@ static bool d3d12_command_queue_exec_submit_needs_fallback_queue(
     return false;
 }
 
-static void *d3d12_command_queue_submission_worker_main(void *userdata)
+/* Returns false for the submission that stops the queue. */
+static bool d3d12_command_queue_process_submission(struct d3d12_command_queue *queue,
+        struct d3d12_command_queue_submission submission, struct d3d12_command_queue_transition_pool *pool)
 {
-    struct d3d12_command_queue_submission submission;
-    struct d3d12_command_queue_transition_pool pool;
     struct vkd3d_queue_timeline_trace_cookie cookie;
-    struct d3d12_command_queue *queue = userdata;
     VkSemaphoreSubmitInfo transition_semaphore;
     VkCommandBufferSubmitInfo transition_cmd;
     VKD3D_UNUSED unsigned int i;
-    HRESULT hr;
 
     VKD3D_REGION_DECL(queue_wait);
     VKD3D_REGION_DECL(queue_signal);
     VKD3D_REGION_DECL(queue_execute);
+
+    if (submission.type != VKD3D_SUBMISSION_BIND_SPARSE)
+        d3d12_command_queue_flush_bind_sparse(queue);
+
+    switch (submission.type)
+    {
+    case VKD3D_SUBMISSION_STOP:
+        cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, "STOP");
+        return false;
+
+    case VKD3D_SUBMISSION_WAIT:
+        VKD3D_REGION_BEGIN(queue_wait);
+        if (is_shared_ID3D12Fence1(submission.wait.fence))
+        {
+            cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, "WAIT (shared)");
+            d3d12_command_queue_flush_waiters(queue, 0u);
+            d3d12_command_queue_wait_shared(queue, shared_impl_from_ID3D12Fence1(submission.wait.fence), submission.wait.value);
+        }
+        else
+        {
+            cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, "WAIT (normal)");
+            d3d12_command_queue_wait(queue, impl_from_ID3D12Fence1(submission.wait.fence),
+                    submission.wait.value, submission.wait.wait_ticket);
+        }
+
+        d3d12_fence_iface_dec_ref(submission.wait.fence);
+        VKD3D_REGION_END(queue_wait);
+        break;
+
+    case VKD3D_SUBMISSION_SIGNAL:
+        cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, "SIGNAL");
+        d3d12_command_queue_flush_waiters(queue, 0u);
+
+        VKD3D_REGION_BEGIN(queue_signal);
+        d3d12_command_queue_signal_inline(queue, submission.signal.fence, submission.signal.value);
+        d3d12_fence_iface_dec_ref(submission.signal.fence);
+        VKD3D_REGION_END(queue_signal);
+        break;
+
+    case VKD3D_SUBMISSION_EXECUTE:
+        VKD3D_REGION_BEGIN(queue_execute);
+        cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, "EXECUTE");
+
+        memset(&transition_cmd, 0, sizeof(transition_cmd));
+        transition_cmd.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+
+        memset(&transition_semaphore, 0, sizeof(transition_semaphore));
+        transition_semaphore.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        transition_semaphore.semaphore = pool->timeline;
+        transition_semaphore.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+        if (d3d12_command_queue_exec_submit_needs_fallback_queue(queue, &submission.execute))
+            transition_cmd.deviceMask = VKD3D_COMMAND_BUFFER_SUBMIT_INFO_DEVICE_MASK_FALLBACK_QUEUE;
+
+        d3d12_command_queue_transition_pool_build(pool, queue->device,
+                submission.execute.transitions,
+                submission.execute.transition_count,
+                transition_cmd.deviceMask != VKD3D_COMMAND_BUFFER_SUBMIT_INFO_DEVICE_MASK_DEFAULT,
+                &transition_cmd.commandBuffer,
+                &transition_semaphore.value);
+
+        d3d12_command_queue_execute(queue, &submission.execute, &transition_cmd, &transition_semaphore);
+
+        /* command_queue_execute takes ownership of the
+         * outstanding_submission_counters and queue_timeline_indices allocations.
+         * The atomic counters are decremented when the submission is observed to be freed.
+         * On error, the counters are freed early, so there is no risk of leak. */
+        vkd3d_free(submission.execute.cmd);
+        vkd3d_free(submission.execute.cmd_cost);
+        vkd3d_free(submission.execute.transitions);
+#ifdef VKD3D_ENABLE_BREADCRUMBS
+        for (i = 0; i < submission.execute.breadcrumb_indices_count; i++)
+        {
+            INFO("=== Executing command list %u (context %u) on VkQueue %p, queue family %u ===\n",
+                    i, submission.execute.breadcrumb_indices[i],
+                    (void*)queue->vkd3d_queue->vk_queue, queue->vkd3d_queue->vk_family_index);
+            vkd3d_breadcrumb_tracer_dump_command_list(&queue->device->breadcrumb_tracer,
+                    submission.execute.breadcrumb_indices[i]);
+            INFO("============================\n");
+        }
+        vkd3d_free(submission.execute.breadcrumb_indices);
+#endif
+        VKD3D_REGION_END(queue_execute);
+        break;
+
+    case VKD3D_SUBMISSION_BIND_SPARSE:
+    {
+        char tag[64];
+        snprintf(tag, sizeof(tag), "SPARSE %p", submission.bind_sparse.dst_resource);
+        cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, tag);
+        d3d12_command_queue_flush_waiters(queue, VKD3D_WAIT_SEMAPHORES_EXTERNAL);
+
+        d3d12_command_queue_bind_sparse(queue, submission.bind_sparse.mode,
+                submission.bind_sparse.dst_resource, submission.bind_sparse.src_resource,
+                submission.bind_sparse.bind_count, submission.bind_sparse.bind_infos);
+        vkd3d_free(submission.bind_sparse.bind_infos);
+        break;
+    }
+
+    case VKD3D_SUBMISSION_DRAIN:
+        cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, "DRAIN");
+        /* Full flush needed to synchronize interop */
+        d3d12_command_queue_flush_waiters(queue, VKD3D_WAIT_SEMAPHORES_EXTERNAL | VKD3D_WAIT_SEMAPHORES_SERIALIZING);
+
+        pthread_mutex_lock(&queue->queue_lock);
+        queue->queue_drain_count++;
+        pthread_cond_signal(&queue->queue_cond);
+        pthread_mutex_unlock(&queue->queue_lock);
+        break;
+
+    case VKD3D_SUBMISSION_QUEUE_USING_CALLBACK:
+        cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, "CALLBACK");
+        /* Only flush waiters if the callback intends to use the queue (for e.g. WSI). */
+        d3d12_command_queue_flush_waiters(queue, VKD3D_WAIT_SEMAPHORES_EXTERNAL | VKD3D_WAIT_SEMAPHORES_SERIALIZING);
+        submission.callback.callback(submission.callback.userdata);
+        break;
+
+    case VKD3D_SUBMISSION_RESOURCE_RETAIN:
+        d3d12_command_queue_defer_release_resource(queue, submission.resource);
+        break;
+
+    default:
+        ERR("Unrecognized submission type %u.\n", submission.type);
+        break;
+    }
+
+    vkd3d_atomic_uint32_decrement(&queue->inflight_submissions, vkd3d_memory_order_release);
+    vkd3d_queue_timeline_trace_complete_execute(&queue->device->queue_timeline_trace, &queue->fence_worker, cookie);
+    return true;
+}
+
+static void *d3d12_command_queue_submission_worker_main(void *userdata)
+{
+    struct d3d12_command_queue_submission submission;
+    struct d3d12_command_queue_transition_pool pool;
+    struct d3d12_command_queue *queue = userdata;
+    HRESULT hr;
 
     vkd3d_set_thread_name("vkd3d_queue");
     queue->submission_thread_tid = vkd3d_get_current_thread_id();
@@ -26566,140 +26749,35 @@ static void *d3d12_command_queue_submission_worker_main(void *userdata)
         memmove(queue->submissions, queue->submissions + 1, queue->submissions_count * sizeof(submission));
         pthread_mutex_unlock(&queue->queue_lock);
 
-        if (submission.type != VKD3D_SUBMISSION_BIND_SPARSE)
-            d3d12_command_queue_flush_bind_sparse(queue);
-
-        switch (submission.type)
-        {
-        case VKD3D_SUBMISSION_STOP:
-            cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, "STOP");
-            goto cleanup;
-
-        case VKD3D_SUBMISSION_WAIT:
-            VKD3D_REGION_BEGIN(queue_wait);
-            if (is_shared_ID3D12Fence1(submission.wait.fence))
-            {
-                cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, "WAIT (shared)");
-                d3d12_command_queue_flush_waiters(queue, 0u);
-                d3d12_command_queue_wait_shared(queue, shared_impl_from_ID3D12Fence1(submission.wait.fence), submission.wait.value);
-            }
-            else
-            {
-                cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, "WAIT (normal)");
-                d3d12_command_queue_wait(queue, impl_from_ID3D12Fence1(submission.wait.fence),
-                        submission.wait.value, submission.wait.wait_ticket);
-            }
-
-            d3d12_fence_iface_dec_ref(submission.wait.fence);
-            VKD3D_REGION_END(queue_wait);
+        if (!d3d12_command_queue_process_submission(queue, submission, &pool))
             break;
-
-        case VKD3D_SUBMISSION_SIGNAL:
-            cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, "SIGNAL");
-            d3d12_command_queue_flush_waiters(queue, 0u);
-
-            VKD3D_REGION_BEGIN(queue_signal);
-            d3d12_command_queue_signal_inline(queue, submission.signal.fence, submission.signal.value);
-            d3d12_fence_iface_dec_ref(submission.signal.fence);
-            VKD3D_REGION_END(queue_signal);
-            break;
-
-        case VKD3D_SUBMISSION_EXECUTE:
-            VKD3D_REGION_BEGIN(queue_execute);
-            cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, "EXECUTE");
-
-            memset(&transition_cmd, 0, sizeof(transition_cmd));
-            transition_cmd.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-
-            memset(&transition_semaphore, 0, sizeof(transition_semaphore));
-            transition_semaphore.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-            transition_semaphore.semaphore = pool.timeline;
-            transition_semaphore.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-
-            if (d3d12_command_queue_exec_submit_needs_fallback_queue(queue, &submission.execute))
-                transition_cmd.deviceMask = VKD3D_COMMAND_BUFFER_SUBMIT_INFO_DEVICE_MASK_FALLBACK_QUEUE;
-
-            d3d12_command_queue_transition_pool_build(&pool, queue->device,
-                    submission.execute.transitions,
-                    submission.execute.transition_count,
-                    transition_cmd.deviceMask != VKD3D_COMMAND_BUFFER_SUBMIT_INFO_DEVICE_MASK_DEFAULT,
-                    &transition_cmd.commandBuffer,
-                    &transition_semaphore.value);
-
-            d3d12_command_queue_execute(queue, &submission.execute, &transition_cmd, &transition_semaphore);
-
-            /* command_queue_execute takes ownership of the
-             * outstanding_submission_counters and queue_timeline_indices allocations.
-             * The atomic counters are decremented when the submission is observed to be freed.
-             * On error, the counters are freed early, so there is no risk of leak. */
-            vkd3d_free(submission.execute.cmd);
-            vkd3d_free(submission.execute.cmd_cost);
-            vkd3d_free(submission.execute.transitions);
-#ifdef VKD3D_ENABLE_BREADCRUMBS
-            for (i = 0; i < submission.execute.breadcrumb_indices_count; i++)
-            {
-                INFO("=== Executing command list %u (context %u) on VkQueue %p, queue family %u ===\n",
-                        i, submission.execute.breadcrumb_indices[i],
-                        (void*)queue->vkd3d_queue->vk_queue, queue->vkd3d_queue->vk_family_index);
-                vkd3d_breadcrumb_tracer_dump_command_list(&queue->device->breadcrumb_tracer,
-                        submission.execute.breadcrumb_indices[i]);
-                INFO("============================\n");
-            }
-            vkd3d_free(submission.execute.breadcrumb_indices);
-#endif
-            VKD3D_REGION_END(queue_execute);
-            break;
-
-        case VKD3D_SUBMISSION_BIND_SPARSE:
-        {
-            char tag[64];
-            snprintf(tag, sizeof(tag), "SPARSE %p", submission.bind_sparse.dst_resource);
-            cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, tag);
-            d3d12_command_queue_flush_waiters(queue, VKD3D_WAIT_SEMAPHORES_EXTERNAL);
-
-            d3d12_command_queue_bind_sparse(queue, submission.bind_sparse.mode,
-                    submission.bind_sparse.dst_resource, submission.bind_sparse.src_resource,
-                    submission.bind_sparse.bind_count, submission.bind_sparse.bind_infos);
-            vkd3d_free(submission.bind_sparse.bind_infos);
-            break;
-        }
-
-        case VKD3D_SUBMISSION_DRAIN:
-            cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, "DRAIN");
-            /* Full flush needed to synchronize interop */
-            d3d12_command_queue_flush_waiters(queue, VKD3D_WAIT_SEMAPHORES_EXTERNAL | VKD3D_WAIT_SEMAPHORES_SERIALIZING);
-
-            pthread_mutex_lock(&queue->queue_lock);
-            queue->queue_drain_count++;
-            pthread_cond_signal(&queue->queue_cond);
-            pthread_mutex_unlock(&queue->queue_lock);
-            break;
-
-        case VKD3D_SUBMISSION_QUEUE_USING_CALLBACK:
-            cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, "CALLBACK");
-            /* Only flush waiters if the callback intends to use the queue (for e.g. WSI). */
-            d3d12_command_queue_flush_waiters(queue, VKD3D_WAIT_SEMAPHORES_EXTERNAL | VKD3D_WAIT_SEMAPHORES_SERIALIZING);
-            submission.callback.callback(submission.callback.userdata);
-            break;
-
-        case VKD3D_SUBMISSION_RESOURCE_RETAIN:
-            d3d12_command_queue_defer_release_resource(queue, submission.resource);
-            break;
-
-        default:
-            ERR("Unrecognized submission type %u.\n", submission.type);
-            break;
-        }
-
-        vkd3d_atomic_uint32_decrement(&queue->inflight_submissions, vkd3d_memory_order_release);
-        vkd3d_queue_timeline_trace_complete_execute(&queue->device->queue_timeline_trace, &queue->fence_worker, cookie);
     }
 
-cleanup:
     d3d12_command_queue_wait_idle(queue);
     d3d12_command_queue_transition_pool_deinit(&pool, queue->device);
     d3d12_command_queue_destroy_serializing_semaphore(queue);
     return NULL;
+}
+
+/* From now on work is submitted by the thread that executes it. For a caller that would wait for the submission
+ * thread anyway, and that never makes this queue wait for a fence. Called before the queue has got any work. */
+HRESULT d3d12_command_queue_enable_inline_submission(struct d3d12_command_queue *queue)
+{
+    struct d3d12_command_queue_transition_pool *pool;
+    HRESULT hr;
+
+    if (!(pool = vkd3d_calloc(1, sizeof(*pool))))
+        return E_OUTOFMEMORY;
+
+    if (FAILED(hr = d3d12_command_queue_transition_pool_init(pool, queue)))
+    {
+        vkd3d_free(pool);
+        return hr;
+    }
+
+    pthread_mutex_init(&queue->inline_lock, NULL);
+    queue->inline_pool = pool;
+    return S_OK;
 }
 
 static HRESULT d3d12_command_queue_init(struct d3d12_command_queue *queue,

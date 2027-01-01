@@ -436,8 +436,11 @@ static dxil_spv_bool dxil_output_remap(void *userdata, const dxil_spv_d3d_stream
     {
         const struct vkd3d_shader_transform_feedback_element *e = &xfb_info->elements[i];
 
+        /* A driver knows no names: the name "@" stands for the output that starts at register index / 4, column index % 4. */
         /* TODO: Stream index matching? */
-        if (!ascii_strcasecmp(e->semantic_name, d3d_output->semantic) && e->semantic_index == d3d_output->semantic_index)
+        if (e->semantic_name && (e->semantic_name[0] == '@' ?
+                e->semantic_index == d3d_output->start_row * 4 + d3d_output->start_col :
+                !ascii_strcasecmp(e->semantic_name, d3d_output->semantic) && e->semantic_index == d3d_output->semantic_index))
         {
             xfb_element = e;
             break;

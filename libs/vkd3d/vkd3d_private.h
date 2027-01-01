@@ -801,6 +801,9 @@ enum vkd3d_allocation_flag
     VKD3D_ALLOCATION_FLAG_REQUIRE_ALIGNED_GPU_ADDRESS = (1u << 8),
 };
 
+/* A heap flag of our own: the heap is a Vulkan allocation by itself. For a driver, whose shared surfaces are allocations of the runtime. */
+#define VKD3D_HEAP_FLAG_NO_SUBALLOCATION ((D3D12_HEAP_FLAGS)0x40000000)
+
 #define VKD3D_MEMORY_CHUNK_SIZE (VKD3D_VA_BLOCK_SIZE * 8)
 #define VKD3D_MEMORY_IMAGE_HEAP_SUBALLOCATE_THRESHOLD (8 * 1024 * 1024)
 #define VKD3D_MEMORY_LARGE_CHUNK_SIZE (VKD3D_MEMORY_IMAGE_HEAP_SUBALLOCATE_THRESHOLD * 4)
@@ -2778,6 +2781,11 @@ struct d3d12_command_allocator
     LONG refcount;
     LONG internal_refcount;
 
+    /* The newest submission by a queue with inline submission, see d3d12_command_allocator_is_idle(). */
+    VkSemaphore inline_semaphore;
+    uint64_t inline_semaphore_value;
+    bool inline_unknown;
+
     D3D12_COMMAND_LIST_TYPE type;
 
     struct vkd3d_view **views;
@@ -3935,6 +3943,9 @@ struct d3d12_command_queue
     pthread_cond_t queue_cond;
     pthread_t submission_thread;
 
+    pthread_mutex_t inline_lock;
+    struct d3d12_command_queue_transition_pool *inline_pool;
+
     struct d3d12_command_queue_submission *submissions;
     size_t submissions_count;
     size_t submissions_size;
@@ -3991,6 +4002,7 @@ HRESULT d3d12_command_queue_create(struct d3d12_device *device,
         const D3D12_COMMAND_QUEUE_DESC *desc, uint32_t vk_family_index, struct d3d12_command_queue **queue);
 void d3d12_command_queue_submit_stop(struct d3d12_command_queue *queue);
 void d3d12_command_queue_signal_inline(struct d3d12_command_queue *queue, d3d12_fence_iface *fence, uint64_t value);
+HRESULT d3d12_command_queue_enable_inline_submission(struct d3d12_command_queue *queue);
 void d3d12_command_queue_enqueue_callback(struct d3d12_command_queue *queue, void (*callback)(void *), void *userdata);
 void d3d12_command_queue_add_submission_locked(struct d3d12_command_queue *queue,
                                                const struct d3d12_command_queue_submission *sub);

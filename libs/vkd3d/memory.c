@@ -2203,7 +2203,8 @@ static bool vkd3d_memory_info_allow_suballocate(struct d3d12_device *device,
         return false;
 
     /* We must never suballocate these. */
-    if ((info->flags & VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH) || (info->heap_flags & D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH))
+    if ((info->flags & VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH) ||
+            (info->heap_flags & (D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH | VKD3D_HEAP_FLAG_NO_SUBALLOCATION)))
         return false;
 
     /* All suballocated buffers must have a GLOBAL buffer that can be used to clear memory. */
