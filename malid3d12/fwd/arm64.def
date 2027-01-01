@@ -1,0 +1,3 @@
+LIBRARY malid3d12.dll
+EXPORTS
+    OpenAdapter12 = malid3d12_arm64.OpenAdapter12
